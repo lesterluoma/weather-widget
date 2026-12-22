@@ -29,33 +29,63 @@ class Element {
   setPadding(...padding) {
     this.padding = padding;
   }
-  layoutVertically() {}
+  layoutVertically() {
+    this.vertical = true;
+  }
   layoutHorizontally() {}
-  centerAlignContent() {}
+  centerAlignContent() {
+    this.centered = true;
+  }
   all(kind) {
     return this.children.flatMap((c) => [
       ...(c.kind === kind ? [c] : []),
       ...c.all(kind),
     ]);
   }
+  // Every word shown, in order, including text drawn into an image.
+  words() {
+    return this.children.flatMap((c) =>
+      c.kind === "text" ? c.text : (c.image?.drawn?.text ?? c.words()),
+    );
+  }
   text(value) {
     return this.all("text").find((t) => t.text === value);
   }
 }
 
+const NOW = new Date(2026, 11, 22, 14, 4);
+const HOUR = 3600 * 1000;
+
+// Hourly chances of rain, starting with the hour that contains NOW.
+function hourly(chances, codes = []) {
+  const start = Math.floor(+NOW / HOUR) * 3600;
+  return {
+    time: chances.map((_, i) => start + i * 3600),
+    precipitation_probability: chances,
+    weather_code: chances.map((_, i) => codes[i] ?? 61),
+  };
+}
+
 const FORECAST = {
-  current: { temperature_2m: 52.4, weather_code: 3, is_day: 1 },
+  current: {
+    temperature_2m: 52.4,
+    apparent_temperature: 42.2,
+    weather_code: 3,
+    is_day: 1,
+  },
   daily: { temperature_2m_max: [53.1], temperature_2m_min: [33.6] },
+  hourly: hourly([...Array(30).fill(10), 60, 100, 70, 20, 90]),
 };
 
 async function run({
-  now = new Date(2026, 11, 22, 14, 4),
+  now = NOW,
   location = async () => ({ latitude: 41.87811, longitude: -87.62980 }),
   load = async () => FORECAST,
+  geocode = async () => [{ locality: "Springfield" }],
   saved = null,
   inWidget = true,
 } = {}) {
-  const result = { urls: [], saved, completed: 0, previews: 0, timers: [] };
+  const result = { urls: [], saved, completed: 0, previews: 0, timers: [], geocodes: 0 };
 
   class FakeDate extends Date {
     constructor(...args) {
@@ -79,13 +109,35 @@ async function run({
       }
     },
     Font: {
-      mediumRoundedSystemFont: (size) => ({ size }),
-      regularRoundedSystemFont: (size) => ({ size }),
+      semiboldSystemFont: (size) => ({ size, weight: "semibold" }),
+      regularSystemFont: (size) => ({ size, weight: "regular" }),
+      mediumSystemFont: (size) => ({ size, weight: "medium" }),
     },
     LinearGradient: class {},
     Size: class {
       constructor(width, height) {
         Object.assign(this, { width, height });
+      }
+    },
+    Rect: class {
+      constructor(x, y, width, height) {
+        Object.assign(this, { x, y, width, height });
+      }
+    },
+    DrawContext: class {
+      setFont(font) {
+        this.font = font;
+      }
+      setTextColor(color) {
+        this.color = color;
+      }
+      setTextAlignedCenter() {}
+      drawTextInRect(text, rect) {
+        if (typeof text !== "string") throw new Error("needs a string");
+        this.drawn = { text, rect, font: this.font, color: this.color };
+      }
+      getImage() {
+        return { drawn: this.drawn, size: this.size };
       }
     },
     SFSymbol: { named: (name) => ({ image: name, applyFont() {} }) },
@@ -97,7 +149,14 @@ async function run({
         result.previews++;
       }
     },
-    Location: { setAccuracyToThreeKilometers() {}, current: location },
+    Location: {
+      setAccuracyToThreeKilometers() {},
+      current: location,
+      reverseGeocode: (...args) => {
+        result.geocodes++;
+        return geocode(...args);
+      },
+    },
     Request: class {
       constructor(url) {
         result.urls.push(url);
@@ -142,4 +201,4 @@ async function run({
   return result;
 }
 
-module.exports = { run, FORECAST };
+module.exports = { run, hourly, FORECAST, NOW };

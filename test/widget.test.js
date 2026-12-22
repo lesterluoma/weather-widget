@@ -1,34 +1,59 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { run, FORECAST } = require("./harness");
+const { run, hourly, FORECAST, NOW } = require("./harness");
 
 const fail = async () => {
   throw new Error("offline");
 };
-const texts = (r) => r.widget.all("text").map((t) => t.text);
-const icon = (r) => r.widget.all("image")[0]?.image;
+const hang = () => new Promise(() => {});
+const hoursLater = (h) => new Date(+NOW + h * 3600 * 1000);
+const texts = (r) => r.widget.words();
+const icons = (r) =>
+  r.widget.all("image").map((i) => i.image).filter((i) => !i.drawn);
 const forecast = (current, high = 53, low = 34) => async () => ({
+  ...FORECAST,
   current: { ...FORECAST.current, ...current },
   daily: { temperature_2m_max: [high], temperature_2m_min: [low] },
 });
+const DATE = ["Tue", "Dec", "22"];
+const FULL = [
+  ...DATE, "Springfield", "52°", "↑53°", "↓34°",
+  "Precipitation", "100% in 1d", "Feels Like", "42°",
+];
+// "Precipitation" comes before its value, so the value is at index 8.
+const RAIN = 8;
 
-test("draws the date and weather in the agreed style", async () => {
+test("draws the date and all the weather details", async () => {
   const r = await run();
-  assert.deepEqual(texts(r), ["Tue", "Dec", "22", "52°", "↑53°", "↓34°"]);
-  assert.equal(icon(r), "cloud.fill");
-  assert.equal(r.widget.text("Tue").textColor.hex, "#ff453a");
-  assert.equal(r.widget.text("Dec").textColor.hex, "#98989d");
-  assert.equal(r.widget.text("↓34°").textColor.hex, "#98989d");
-  assert.deepEqual(
-    r.widget.backgroundGradient.colors.map((c) => c.hex),
-    ["#1f1f1f", "#0c0c0c"],
-  );
-  assert.equal(r.widget.text("22").font.size, 76);
-  assert.equal(r.widget.text("52°").textOpacity, 1);
+  assert.deepEqual(texts(r), FULL);
+  assert.deepEqual(icons(r), ["location.fill", "cloud.fill", "cloud.rain.fill"]);
   assert.equal(r.completed, 1);
 });
 
-test("asks for Fahrenheit with rounded coordinates", async () => {
+test("puts a black calendar square inside the grey weather widget", async () => {
+  const r = await run();
+  const hexes = (g) => g.colors.map((c) => c.hex);
+  assert.deepEqual(hexes(r.widget.backgroundGradient), ["#7a8490", "#59626d"]);
+  const calendar = r.widget.all("stack").find((s) => s.backgroundGradient);
+  assert.deepEqual(hexes(calendar.backgroundGradient), ["#1f1f1f", "#0c0c0c"]);
+  assert.ok(calendar.cornerRadius > 0);
+  assert.deepEqual(calendar.words(), DATE);
+  const { drawn } = calendar.all("image")[0].image;
+  assert.equal(drawn.color.hex, "#ffffff");
+  assert.equal(drawn.font.weight, "semibold"); // matches Apple's Calendar widget
+  assert.equal(calendar.text("Tue").textColor.hex, "#ff453a");
+  assert.equal(calendar.text("Dec").textColor.hex, "#98989d");
+});
+
+test("leaves equal space on both sides of the weather details", async () => {
+  const { widget } = await run();
+  const [, , , widgetRight] = widget.padding;
+  const [, weather] = widget.children[0].children;
+  const [, left, , right] = weather.padding;
+  assert.equal(left, right + widgetRight);
+});
+
+test("asks for the right data with rounded coordinates", async () => {
   const { urls } = await run();
   const url = new URL(urls[0]);
   assert.equal(url.host, "api.open-meteo.com");
@@ -36,6 +61,9 @@ test("asks for Fahrenheit with rounded coordinates", async () => {
   assert.equal(url.searchParams.get("longitude"), "-87.63");
   assert.equal(url.searchParams.get("temperature_unit"), "fahrenheit");
   assert.equal(url.searchParams.get("timezone"), "auto");
+  assert.equal(url.searchParams.get("timeformat"), "unixtime");
+  assert.match(url.searchParams.get("current"), /apparent_temperature/);
+  assert.match(url.searchParams.get("hourly"), /precipitation_probability/);
 });
 
 test("picks day and night icons, and a cloud for unknown codes", async () => {
@@ -55,64 +83,132 @@ test("picks day and night icons, and a cloud for unknown codes", async () => {
   ];
   for (const [weather_code, is_day, expected] of cases) {
     const r = await run({ load: forecast({ weather_code, is_day }) });
-    assert.equal(icon(r), expected, `code ${weather_code}, day ${is_day}`);
+    assert.equal(icons(r)[1], expected, `code ${weather_code}, day ${is_day}`);
   }
 });
 
 test("shows negative and three-digit temperatures in full", async () => {
   const cold = await run({ load: forecast({ temperature_2m: -12.3 }, -4, -18) });
-  assert.deepEqual(texts(cold).slice(3), ["-12°", "↑-4°", "↓-18°"]);
+  assert.deepEqual(texts(cold).slice(4, 7), ["-12°", "↑-4°", "↓-18°"]);
   const hot = await run({ load: forecast({ temperature_2m: 104 }, 110, 100) });
-  assert.deepEqual(texts(hot).slice(3), ["104°", "↑110°", "↓100°"]);
-  assert.ok(hot.widget.text("104°").minimumScaleFactor < 1);
+  assert.deepEqual(texts(hot).slice(4, 7), ["104°", "↑110°", "↓100°"]);
   const zero = await run({ load: forecast({ temperature_2m: -0.4 }) });
-  assert.equal(texts(zero)[3], "0°");
+  assert.equal(texts(zero)[4], "0°");
+});
+
+test("describes the next likely spell of rain or snow", async () => {
+  const value = async (chances, codes) => {
+    const load = async () => ({ ...FORECAST, hourly: hourly(chances, codes) });
+    const r = await run({ load });
+    return [texts(r)[RAIN], icons(r)[2]];
+  };
+  const rainIcon = "cloud.rain.fill";
+  assert.deepEqual(await value([80, 90, 10]), ["90% now", rainIcon]);
+  assert.deepEqual(await value([0, 50, 10]), ["50% in 1h", rainIcon]);
+  assert.deepEqual(
+    await value([...Array(23).fill(0), 70]),
+    ["70% in 23h", rainIcon],
+  );
+  assert.deepEqual(await value([0, 0, 49]), ["None in 7d", rainIcon]);
+  // Uses the icon for the hour with the highest chance.
+  assert.deepEqual(
+    await value([0, 60, 90], [3, 61, 73]),
+    ["90% in 1h", "cloud.snow.fill"],
+  );
+  // A cloudy code at that hour still gets a rain icon.
+  assert.deepEqual(await value([0, 60], [3, 3]), ["60% in 1h", rainIcon]);
+});
+
+test("ignores hours that have already passed", async () => {
+  const chances = [90, 10, 10, 60];
+  const load = async () => ({ ...FORECAST, hourly: hourly(chances) });
+  const r = await run({ load, now: hoursLater(1) });
+  assert.equal(texts(r)[RAIN], "60% in 2h");
 });
 
 test("shows dimmed saved weather when the request fails", async () => {
   const { saved } = await run();
   const r = await run({ load: fail, saved });
-  assert.equal(texts(r)[3], "52°");
+  assert.deepEqual(texts(r), FULL);
   assert.ok(r.widget.text("52°").textOpacity < 1);
-  assert.ok(r.widget.all("image")[0].imageOpacity < 1);
-  assert.equal(r.widget.text("22").textOpacity ?? 1, 1);
+  const [date, , cloud] = r.widget.all("image");
+  assert.ok(cloud.imageOpacity < 1);
+  assert.equal(date.imageOpacity ?? 1, 1);
+});
+
+test("counts down saved rain, then drops it once it has passed", async () => {
+  const { saved } = await run();
+  const at = async (h) =>
+    texts(await run({ load: fail, saved, now: hoursLater(h) }))[RAIN];
+  assert.equal(await at(20), "100% in 10h");
+  assert.equal(await at(31), "100% now");
+  assert.equal(await at(40), "--");
 });
 
 test("treats an error response as a failed request", async () => {
   const { saved } = await run();
-  const r = await run({
-    load: async () => ({ error: true, reason: "limit exceeded" }),
-    saved,
-  });
-  assert.equal(texts(r)[3], "52°");
+  const load = async () => ({ error: true, reason: "limit exceeded" });
+  const r = await run({ load, saved });
   assert.ok(r.widget.text("52°").textOpacity < 1);
+});
+
+test("still shows the weather if the rain forecast is missing", async () => {
+  const r = await run({ load: async () => ({ ...FORECAST, hourly: undefined }) });
+  assert.equal(texts(r)[4], "52°");
+  assert.equal(texts(r)[RAIN], "--");
 });
 
 test("shows the date and --° when nothing is saved", async () => {
   const r = await run({ load: fail });
-  assert.deepEqual(texts(r), ["Tue", "Dec", "22", "--°"]);
+  assert.deepEqual(texts(r), [...DATE, "Springfield", "--°"]);
   assert.equal(r.completed, 1);
 });
 
-test("uses the saved location when location fails", async () => {
+test("replaces data saved by the first version", async () => {
+  const saved = JSON.stringify({
+    location: { latitude: 41.88, longitude: -87.63 },
+    weather: { temperature: 50, high: 53, low: 34, code: 3, isDay: true },
+  });
+  assert.deepEqual(texts(await run({ saved })), FULL);
+  assert.equal(texts(await run({ saved, load: fail })).at(-1), "--°");
+});
+
+test("uses the saved location, without the arrow, when location fails", async () => {
   const { saved } = await run();
   const r = await run({ location: fail, saved });
   assert.equal(new URL(r.urls[0]).searchParams.get("latitude"), "41.88");
+  assert.deepEqual(texts(r), FULL);
+  assert.ok(!icons(r).includes("location.fill"));
   assert.equal(r.widget.text("52°").textOpacity, 1);
 });
 
-test("stops waiting for a hung location after 8 seconds", async () => {
+test("stops waiting for a hung location or city lookup", async () => {
   const { saved } = await run();
-  const r = await run({ location: () => new Promise(() => {}), saved });
-  assert.deepEqual(r.timers, [8000]);
-  assert.equal(texts(r)[3], "52°");
-  assert.equal(r.completed, 1);
+  const noLocation = await run({ location: hang, saved });
+  assert.deepEqual(noLocation.timers, [8000]);
+  assert.deepEqual(texts(noLocation), FULL);
+  const noCity = await run({ geocode: hang });
+  assert.deepEqual(noCity.timers, [8000, 4000]);
+  assert.equal(texts(noCity)[3], "52°");
+  assert.equal(noCity.completed, 1);
+});
+
+test("looks up the city only when the location changes", async () => {
+  const { saved } = await run();
+  assert.equal((await run({ saved })).geocodes, 0);
+  const moved = await run({
+    saved,
+    location: async () => ({ latitude: 40, longitude: -80 }),
+    geocode: fail,
+  });
+  assert.equal(moved.geocodes, 1);
+  assert.ok(!texts(moved).includes("Springfield")); // never a wrong city
 });
 
 test("makes no request when there is no location at all", async () => {
   const r = await run({ location: fail });
   assert.deepEqual(r.urls, []);
-  assert.equal(texts(r)[3], "--°");
+  assert.deepEqual(texts(r), [...DATE, "--°"]);
 });
 
 test("remembers the location even if the weather request fails", async () => {
@@ -124,7 +220,7 @@ test("remembers the location even if the weather request fails", async () => {
 test("ignores a corrupt saved file", async () => {
   for (const saved of ["{oops", "null", "[]", '{"weather":{}}']) {
     const r = await run({ load: fail, saved });
-    assert.equal(texts(r)[3], "--°", saved);
+    assert.equal(texts(r).at(-1), "--°", saved);
   }
 });
 
